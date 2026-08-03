@@ -689,12 +689,56 @@ static void read_f32_slice(shards *S, const char *name, float *out, int64_t off,
     posix_fadvise(t->fd, t->off + off*esz, cnt*esz, POSIX_FADV_DONTNEED);
 }
 
+/* DIRECT=1 -> read the expert slabs through st.h's O_DIRECT twin fd, bypassing
+ * the page cache. This engine streams ~28 MB per expert and then immediately
+ * fadvise(DONTNEED)s it, so the page cache only ever costs us a copy plus
+ * readahead we never reuse. O_DIRECT requires the buffer, the file offset AND
+ * the length to be block-aligned, hence the aligned bounce buffer + memcpy of
+ * the requested sub-range. Any failure (no twin fd, no aligned memory, short
+ * read) falls through to the original buffered path rather than aborting, so
+ * DIRECT=1 can never make a working host stop working.
+ * Measured +65% on an NVMe host in colibri.c (#200); on a rotational array the
+ * page cache may actually be earning its keep, so this stays opt-in. */
+static int g_ink_direct = 0;
+#define INK_DIO_ALIGN 4096
+
 /* raw byte slice of a U8 container tensor */
 static void read_u8_slice(shards *S, const char *name, uint8_t *out, int64_t boff, int64_t nb) {
     st_tensor *t = st_find(S, name);
     if (!t) { fprintf(stderr, "missing tensor: %s\n", name); exit(1); }
-    if (pread(t->fd, out, (size_t)nb, t->off + boff) != (ssize_t)nb) { perror("pread u8 slice"); exit(1); }
-    posix_fadvise(t->fd, t->off + boff, nb, POSIX_FADV_DONTNEED);
+    int64_t base = t->off + boff;
+    if (g_ink_direct) {
+        int dfd = st_direct_fd(S, t->fd);
+        if (dfd < 0) {
+            static int warned = 0;   /* benign race: a duplicate line is harmless */
+            if (!warned) { warned = 1;
+                fprintf(stderr, "[io] DIRECT=1 but this file has no O_DIRECT twin fd "
+                                "— silently using buffered reads (%s)\n", name); }
+        }
+        if (dfd >= 0) {
+            int64_t start = base & ~(int64_t)(INK_DIO_ALIGN - 1);
+            int64_t end   = (base + nb + INK_DIO_ALIGN - 1) & ~(int64_t)(INK_DIO_ALIGN - 1);
+            size_t  span  = (size_t)(end - start);
+            size_t  need  = (size_t)(base - start) + (size_t)nb;  /* bytes we actually require */
+            void   *buf   = NULL;
+            if (posix_memalign(&buf, INK_DIO_ALIGN, span) == 0 && buf) {
+                size_t got = 0;
+                while (got < span) {          /* a short read is legal against EOF */
+                    ssize_t r = pread(dfd, (uint8_t *)buf + got, span - got, start + (int64_t)got);
+                    if (r <= 0) break;
+                    got += (size_t)r;
+                }
+                if (got >= need) {            /* our sub-range is covered */
+                    memcpy(out, (uint8_t *)buf + (base - start), (size_t)nb);
+                    free(buf);
+                    return;
+                }
+                free(buf);                    /* fall back, do not abort */
+            }
+        }
+    }
+    if (pread(t->fd, out, (size_t)nb, base) != (ssize_t)nb) { perror("pread u8 slice"); exit(1); }
+    posix_fadvise(t->fd, base, nb, POSIX_FADV_DONTNEED);
 }
 
 /* container rows -> int8: rowb==cols is int8 verbatim; rowb==cols/2 is packed
@@ -1977,6 +2021,8 @@ int main(int argc, char **argv) {
         sprintf(w, "<|audio_end|><|end_message|><|message_model|>");
         prompt = chat_buf;
     }
+    g_ink_direct = getenv("DIRECT") ? atoi(getenv("DIRECT")) : 0;   /* see read_u8_slice */
+
     if (cap < 0) cap = (prompt || pfile) ? 0 : 16;   /* generate mode defaults to RAM-sized auto cap */
     if (bits && (bits < 2 || bits > 8)) { fprintf(stderr, "quant_bits must be 0 (f32) or 2..8\n"); return 1; }
 

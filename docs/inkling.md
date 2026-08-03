@@ -191,6 +191,7 @@ SNAP=~/Models/inkling_i4 ./c/inkling -f warmup_prompts.txt -n 32
 | `USAGE_SAVE=0` | don't rewrite the history (benchmark runs) |
 | `NOGPU=1` / `GPU_DEV=<n>` | disable CUDA / select device |
 | `IDOT=0` | byte-exact scalar int kernels (debugging) |
+| `DIRECT=1` | read the routed-expert slabs through the O_DIRECT twin fd, bypassing the page cache. The engine streams ~28 MB per expert and immediately `fadvise(DONTNEED)`s it, so those pages are never reused — buffered I/O only adds a copy and readahead. Same name and meaning as `DIRECT` in `colibri.c`. Off by default; falls back to buffered reads wherever O_DIRECT is unavailable. Measured **−18% end-to-end** (−20% prefill, −16% decode) on a rotational RAID host — see below |
 | `TOPP=<p>` | adaptive routing: keep routed experts up to cumulative weight `p`, drop the tail. **Trims the routing** — fewer experts read per token (the lever that matters on a disk-bound host), but a different computation from the declared top-k. Off by default; the run reports `[topp] … N/M routed used (X% trimmed)` so the trade is measurable. Same semantics as `TOPP` in `colibri.c` and `K3_TOPP` in `kimi_k3.c` |
 | First positional arg | expert-cache cap per layer (`0` = auto-size from free RAM) |
 
@@ -214,6 +215,42 @@ grows toward the trained-prompt number as real-use history accumulates.
 
 Phase profile at high hit rates: ~90% CPU expert matmul — the next lever is
 expert compute on the GPU, not more I/O work.
+
+## `DIRECT=1` on a rotational-RAID host (975B, 2× Xeon Gold 6230 / 80t, 503 GB DDR4)
+
+Storage is **not** NVMe here: a PERC H740P array reporting `ROTA=1`, measured with the
+repo's own `iobench` at **0.81 GB/s (1 thread) / 1.31 GB/s (8 threads)** on cold data
+(a >3 GB file untouched for >7 days; `/proc/sys/vm/drop_caches` was not available).
+Base commit `b085b48`. gcc 9.4.0, Ubuntu 20.04, `make -C c inkling ARCH=native`.
+
+```sh
+SNAP=~/Models/inkling_i4 DIRECT=$D USAGE_SAVE=0 OMP_NUM_THREADS=72 \
+  ./c/inkling 16 --chat -p "Explain the tradeoffs between optimistic and pessimistic \
+concurrency control in databases." -n 24
+```
+
+Warm-up policy: none beyond the model load; the pin history is **frozen** (`USAGE_SAVE=0`)
+so both arms read an identical `.coli_usage`. Runs are **alternated `D1,D0,D1,D0`** rather
+than grouped, so neither arm inherits the other's page cache. 2 runs per configuration.
+
+| | prefill | decode (24 tok) | RSS |
+|---|---|---|---|
+| `DIRECT=1` | 63.7 / 65.5 s (med 64.6) | **79.7 / 82.1 s (med 80.9)** | 43.5 GB |
+| `DIRECT=0` | 81.3 / 80.2 s (med 80.8) | 96.1 / 95.9 s (med 96.0) | 42.3 GB |
+
+**−20% prefill, −16% decode, −18% end-to-end.** The dense set is the int4-gs64 container
+and the expert cache is `cap=16`.
+
+Two invariants held in all four runs, which is the point: the generated text was
+**byte-identical** (md5 `f339f957…` across every run) and the cache hit rate was identical
+to the counter (38.6%, 7408 hit / 11792 load). `DIRECT=1` changes the cost of a miss, not
+which experts are selected.
+
+Cost: ~1.2 GB extra RSS from the aligned bounce buffers across 72 threads.
+
+For context, on the same host the expert-cache sweep moved decode only 0.24 → 0.26 tok/s
+between `cap=8` (28.8 GB) and `cap=32` (69.4 GB) — so **`cap=16` + `DIRECT=1` (43 GB) beats
+`cap=32` buffered (69 GB)**. On a disk-bound host the cost per miss is the larger lever.
 
 ## Validation
 
